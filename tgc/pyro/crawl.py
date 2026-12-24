@@ -1,6 +1,9 @@
 import argparse
 import asyncio
 import json
+import os
+import re
+import sys
 from pathlib import Path
 
 from PIL import Image
@@ -13,7 +16,7 @@ from pyrogram.types import User, Chat, Message, Sticker
 from .config import load_config, Config
 from .consts import HTML
 from .convert import convert_text, convert_media_dict
-from .download_media import download_media, has_media, guess_ext, download_media_urlsafe
+from .download_media import download_media, has_media, guess_ext, download_media_urlsafe, run_locked
 from .grouper import group_msgs
 from ..convert_export import remove_nones
 from ..convert_media_types import tgs_to_apng
@@ -164,10 +167,17 @@ async def process_message(msg: Message, path: Path, export: dict) -> dict:
 
         # Convert tgs sticker
         if fp.suffix == '.tgs':
-            fp = Path(tgs_to_apng(fp))
+            fp = Path(await run_locked(fp, tgs_to_apng, fp))
 
         f['url'] = str(fp.absolute().relative_to(path.absolute()))
         f['size'] = f.pop('file_size', None)
+
+        # Photos get a thumbnail made from the full image below, and static stickers are small enough
+        # to be their own thumbnail, so neither needs the one from Telegram
+        if f.get('media_type') == 'photo' or (f.get('media_type') == 'sticker' and fp.suffix == '.webp'):
+            f.pop('thumbs', None)
+            if f['media_type'] == 'sticker':
+                f['thumb'] = f['url']
 
         # Download the largest thumbnail
         if f.get('thumbs'):
@@ -176,7 +186,7 @@ async def process_message(msg: Message, path: Path, export: dict) -> dict:
                 ext = guess_ext(app, FileId.decode(thumb['file_id']).file_type, None)
                 fp = await download_media(app, thumb['file_id'], directory=media_path,
                                           fname=fp.with_suffix(fp.suffix + f'_thumb{ext}').name)
-                webp_thumb = create_webp_thumbnail(fp)
+                webp_thumb = await run_locked(fp, create_webp_thumbnail, fp)
                 f['thumb'] = str((webp_thumb or fp).absolute().relative_to(path.absolute()))
                 del f['thumbs']
             except Exception as e:
@@ -193,51 +203,80 @@ async def process_message(msg: Message, path: Path, export: dict) -> dict:
             full_img_path = path / img['url']
             if full_img_path.is_file():
                 # Read image size
-                img['width'], img['height'] = Image.open(full_img_path).size
+                try:
+                    with Image.open(full_img_path) as im:
+                        img['width'], img['height'] = im.size
+                except OSError as e:
+                    # Image documents can be in a format Pillow can't read (e.g. HEIC, SVG)
+                    print(f"Warning: Failed to read image size for message #{msg.id}: {e}")
 
                 # Create WebP thumbnail
-                thumb_path = create_webp_thumbnail(full_img_path)
+                thumb_path = await run_locked(full_img_path, create_webp_thumbnail, full_img_path)
                 if thumb_path:
                     img['thumb'] = str(thumb_path.relative_to(path))
 
     return remove_keys(remove_nones(m), {'file_id', 'file_unique_id', 'raw'})
 
 
+async def process_messages(msgs: list[Message], path: Path, export: dict) -> list[dict]:
+    """
+    Process messages concurrently, keeping their order
+    """
+    slots = asyncio.Semaphore(cfg.concurrency)
+
+    async def process(msg: Message) -> dict:
+        async with slots:
+            return await process_message(msg, path, export)
+
+    async with asyncio.TaskGroup() as tg:
+        tasks = [tg.create_task(process(m)) for m in msgs]
+    return [t.result() for t in tasks]
+
+
 async def download_custom_emojis(msgs: list[Message], results: list[dict], path: Path):
     print("Downloading custom emojis...")
     # List custom emoji ids
-    ids = {e.custom_emoji_id for msg in msgs if msg.text and msg.text.entities for e in msg.text.entities if e.custom_emoji_id}
-    ids.update({e.custom_emoji_id for msg in msgs if msg.caption_entities for e in msg.caption_entities if e.custom_emoji_id})
-    ids.update({e.custom_emoji_id for msg in msgs if getattr(msg, 'quote', None) and msg.quote.entities for e in msg.quote.entities if e.custom_emoji_id})
-    ids.update({r.custom_emoji_id for msg in msgs if getattr(msg, 'reactions', None) and getattr(msg.reactions, 'reactions', None) for r in msg.reactions.reactions if r.custom_emoji_id})
-    import re
+    ids = {r.custom_emoji_id for msg in msgs if getattr(msg, 'reactions', None) and getattr(msg.reactions, 'reactions', None) for r in msg.reactions.reactions if r.custom_emoji_id}
     for r in results:
         for txt in [r.get('text'), (r.get('quote') or {}).get('text')]:
             if txt and isinstance(txt, str):
-                for match in re.findall(r'emoji/(\d+)', txt):
-                    ids.add(int(match))
-    ids = list(ids)
-    orig_ids = list(ids)
+                ids.update(re.findall(r'emoji-src="emoji/(\d+)"', txt))
+    ids = sorted(ids)
 
     # Query stickers 200 ids at a time
     stickers: list[Sticker] = []
-    while ids:
-        stickers += await app.get_custom_emoji_stickers(ids[:200])
-        ids = ids[200:]
+    for i in range(0, len(ids), 200):
+        stickers += await app.get_custom_emoji_stickers(ids[i:i + 200])
 
     # Download stickers
-    for id, s in zip(orig_ids, stickers):
+    async def download(s: Sticker) -> tuple[str, str]:
         ext = guess_ext(app, FileId.decode(s.file_id).file_type, s.mime_type)
-        op = (await download_media(app, s, path / "emoji", f'{id}{ext}')).absolute().relative_to(path.absolute())
+        fp = await download_media(app, s, path / "emoji", f'{s.custom_emoji_id}{ext}')
+        return s.custom_emoji_id, str(fp.absolute().relative_to(path.absolute()))
 
-        # Replace sticker paths
-        for r in results:
-            if "text" in r and isinstance(r['text'], str):
-                r['text'] = r['text'].replace(f'<i class="custom-emoji" emoji-src="emoji/{id}">',
-                                              f'<i class="custom-emoji" emoji-src="{op}">')
-            if "quote" in r and isinstance(r.get("quote"), dict) and isinstance(r["quote"].get("text"), str):
-                r['quote']['text'] = r['quote']['text'].replace(f'<i class="custom-emoji" emoji-src="emoji/{id}">',
-                                                                f'<i class="custom-emoji" emoji-src="{op}">')
+    # Telegram leaves out emojis that no longer exist, so match them by their own id
+    paths = dict(await asyncio.gather(*[download(s) for s in stickers]))
+
+    # Replace sticker paths
+    def replace(txt: str) -> str:
+        return re.sub(r'emoji-src="emoji/(\d+)"',
+                      lambda m: f'emoji-src="{paths[m[1]]}"' if m[1] in paths else m[0], txt)
+
+    for r in results:
+        if isinstance(r.get('text'), str):
+            r['text'] = replace(r['text'])
+        if isinstance(r.get('quote'), dict) and isinstance(r['quote'].get('text'), str):
+            r['quote']['text'] = replace(r['quote']['text'])
+
+
+def write_atomic(fp: Path, data: str):
+    """
+    Write a file in one step, so that a web server never reads a half-written one
+    """
+    fp = fp.resolve()
+    tmp = fp.with_name(fp.name + '.tmp')
+    write(tmp, data)
+    os.replace(tmp, fp)
 
 
 def get_post_ids(p: dict) -> set[int]:
@@ -253,7 +292,21 @@ def get_post_ids(p: dict) -> set[int]:
     return ids
 
 
-async def process_chat(chat_id: int, path: Path, export: dict, full: bool = False, overlap: int | None = None):
+def save_posts(posts: list[dict], path: Path, export: dict):
+    write_atomic(path / "posts.json", json_stringify(posts, indent=2))
+    write_atomic(path / "index.html", HTML.replace("$$POSTS_DATA$$", json_stringify(posts)))
+
+    if 'rss' in export:
+        print("Exporting RSS feed...")
+        posts_to_feed(path, FeedMeta(**export['rss']))
+
+
+async def process_chat(chat_id: int, path: Path, export: dict, full: bool = False, overlap: int | None = None) -> bool:
+    """
+    Crawl a chat and save its posts
+
+    :return: Whether every message could be fetched
+    """
     chat: Chat = await app.get_chat(chat_id)
     printc(f"&aChat obtained. Chat name: {chat.title} | Type: {chat.type} | ID: {chat.id}")
 
@@ -294,13 +347,15 @@ async def process_chat(chat_id: int, path: Path, export: dict, full: bool = Fals
     msgs = []
     curr_idx = start_idx
     batch_size = 200
+    complete = True
 
     while True:
         end_idx = curr_idx + batch_size
         try:
             additional_msgs = await app.get_messages(chat.id, range(curr_idx, end_idx), replies=0)
         except Exception as e:
-            print(f"Error fetching message batch {curr_idx}..{end_idx}: {e}")
+            printc(f"&cError fetching message batch {curr_idx}..{end_idx - 1}: {e!r}")
+            complete = False
             break
 
         additional_msgs = [m for m in additional_msgs if not m.empty]
@@ -320,7 +375,13 @@ async def process_chat(chat_id: int, path: Path, export: dict, full: bool = Fals
 
         curr_idx = end_idx
 
-    results = [await process_message(m, path, export) for m in msgs]
+    # Saving a partial crawl over an existing backup would drop every post that wasn't fetched. A first
+    # crawl has nothing to lose, and the next run continues from where it stopped.
+    if not complete and (posts_file.is_file() or not msgs):
+        printc(f"&cCrawl incomplete, leaving {posts_file} as it was")
+        return False
+
+    results = await process_messages(msgs, path, export)
     await download_custom_emojis(msgs, results, path)
 
     # Group new messages, resolving replies using preserved posts
@@ -333,21 +394,18 @@ async def process_chat(chat_id: int, path: Path, export: dict, full: bool = Fals
 
     optimize_post_images(final_posts, path)
 
-    write(path / "posts.json", json_stringify(final_posts, indent=2))
-    write(path / "index.html", HTML.replace("$$POSTS_DATA$$", json_stringify(final_posts)))
-
-    if 'rss' in export:
-        print("Exporting RSS feed...")
-        posts_to_feed(path, FeedMeta(**export['rss']))
+    save_posts(final_posts, path, export)
 
     printc(f"&aDone! Saved to {path / 'posts.json'} ({len(final_posts)} total posts)")
+    return complete
 
 
-async def run_app(full: bool = False, overlap: int | None = None):
+async def run_app(full: bool = False, overlap: int | None = None) -> bool:
     me: User = await app.get_me()
     printc(f"&aLogin success! ID: {me.id} | is_bot: {me.is_bot}")
-    for export in cfg.exports:
-        await process_chat(int(export["chat_id"]), Path(export["path"]), export, full=full, overlap=overlap)
+    results = [await process_chat(int(export["chat_id"]), Path(export["path"]), export, full=full, overlap=overlap)
+               for export in cfg.exports]
+    return all(results)
 
 
 cfg: Config
@@ -360,14 +418,24 @@ def run():
     parser.add_argument("config", help="Config path", nargs="?", default="config.toml")
     parser.add_argument("--full", action="store_true", help="Perform a full crawl from the beginning instead of incremental")
     parser.add_argument("--overlap", type=int, default=None, help="Number of recent posts to overlap during incremental crawl (default: 20)")
+    parser.add_argument("--watch", action="store_true", help="Keep running after the crawl, and save new posts, edits and deletions as they happen")
     args = parser.parse_args()
     cfg = load_config(args.config)
 
     app = Client("Bot", cfg.api_id or 2048, cfg.api_hash or "b18441a1ff607e10a989891a5462e627",
+                 max_concurrent_transmissions=cfg.concurrency,
+                 # These cost extra requests: one per sticker set for a name that tg-blog doesn't use, and one
+                 # per live reply for a message that is already in the backup
+                 fetch_stickers=False, fetch_replies=False,
                  **(dict(bot_token=cfg.bot_token) if cfg.bot_token else {}))
 
     async def main():
         async with app:
-            await run_app(full=args.full, overlap=args.overlap)
+            if args.watch:
+                from .watch import watch
+                return await watch(full=args.full, overlap=args.overlap)
+            return await run_app(full=args.full, overlap=args.overlap)
 
-    asyncio.run(main())
+    # Let cron or systemd notice an incomplete crawl
+    if not asyncio.run(main()):
+        sys.exit(1)

@@ -53,9 +53,20 @@ class TestNewMessageTypes(unittest.TestCase):
         self.assertEqual(start, '<a href="tel:+1234567890">')
 
         # BANK_CARD
-        en_card = MessageEntity(type=MessageEntityType.BANK_CARD, offset=0, length=16)
+        bank_card = getattr(MessageEntityType, "BANK_CARD_NUMBER", None) or MessageEntityType.BANK_CARD
+        en_card = MessageEntity(type=bank_card, offset=0, length=16)
         start, end = entity_start_end("1234567812345678", en_card)
         self.assertEqual(start, "<code>")
+
+        # PRE and types without a tag come after BANK_CARD, whose name depends on the Kurigram version
+        en_pre = MessageEntity(type=MessageEntityType.PRE, offset=0, length=4, language="python")
+        self.assertEqual(entity_start_end("x=1", en_pre), ('<pre language="python">', "</pre>"))
+        self.assertIsNone(entity_start_end("x", MessageEntity(type=MessageEntityType.UNKNOWN, offset=0, length=1)))
+
+    def test_url_without_scheme(self):
+        for text, url in [("example.com", "https://example.com"), ("http://a.com", "http://a.com")]:
+            en = MessageEntity(type=MessageEntityType.URL, offset=0, length=len(text))
+            self.assertEqual(entity_start_end(text, en)[0], f'<a href="{url}">')
 
 
 if __name__ == "__main__":

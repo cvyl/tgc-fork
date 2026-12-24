@@ -1,3 +1,5 @@
+import re
+
 from hypy_utils.dict_utils import deep_dict
 from pyrogram.enums import MessageEntityType
 from pyrogram.parser import utils
@@ -57,7 +59,9 @@ def entity_start_end(text: str, en: MessageEntity) -> tuple[str, str] | None:
         case MessageEntityType.TEXT_LINK:
             return f'<a href="{en.url}">', '</a>'
         case MessageEntityType.URL:
-            return f'<a href="{text}">', '</a>'
+            # Telegram also links bare domains, which a browser would treat as a relative path
+            url = text if re.match(r'[a-zA-Z][a-zA-Z0-9+.-]*://', text) else f'https://{text}'
+            return f'<a href="{url}">', '</a>'
         case MessageEntityType.HASHTAG:
             return f'<a href="#{text}">', '</a>'
         case MessageEntityType.CASHTAG:
@@ -73,12 +77,13 @@ def entity_start_end(text: str, en: MessageEntity) -> tuple[str, str] | None:
             return f'<a href="mailto:{text}">', '</a>'
         case MessageEntityType.PHONE_NUMBER:
             return f'<a href="tel:{text}">', '</a>'
-        case MessageEntityType.BANK_CARD:
-            return "<code>", "</code>"
         case MessageEntityType.PRE:
             lang = en.language
             return f'<pre language="{lang}">' if lang else f"<pre>", f"</pre>"
         case _:
+            # Kurigram 2.2.28 renamed BANK_CARD, so look it up by name instead of by attribute
+            if en.type.name in ('BANK_CARD', 'BANK_CARD_NUMBER'):
+                return "<code>", "</code>"
             # Check expandable blockquote if supported by runtime
             if getattr(MessageEntityType, 'EXPANDABLE_BLOCKQUOTE', None) and en.type == MessageEntityType.EXPANDABLE_BLOCKQUOTE:
                 return '<blockquote expandable class="expandable">', '</blockquote>'

@@ -12,6 +12,8 @@ class Config:
     api_hash: str
     bot_token: str
     exports: list[dict]
+    # Number of media files to download at the same time
+    concurrency: int = 4
 
 
 def load_config(path: str = "config.toml") -> Config:

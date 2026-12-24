@@ -16,9 +16,8 @@
 #  You should have received a copy of the GNU Lesser General Public License
 #  along with Pyrogram.  If not, see <http://www.gnu.org/licenses/>.
 import asyncio
-import shutil
+from collections import defaultdict
 from pathlib import Path
-from tempfile import TemporaryDirectory
 from typing import Callable, Any
 
 from hypy_utils import ensure_dir, md5
@@ -27,6 +26,18 @@ from pyrogram import types, Client
 from pyrogram.errors import FloodWait
 from pyrogram.file_id import FileId, FileType, PHOTO_TYPES
 from pyrogram.types import Message
+
+
+# Messages are processed concurrently and can share a file (e.g. a reused sticker)
+_path_locks: defaultdict[Path, asyncio.Lock] = defaultdict(asyncio.Lock)
+
+
+async def run_locked(path: Path, fn: Callable, *args) -> Any:
+    """
+    Run a blocking function in a thread, while no other task is working on the same path
+    """
+    async with _path_locks[path]:
+        return await asyncio.to_thread(fn, *args)
 
 
 def guess_ext(client: Client, file_type: int, mime_type: str | None) -> str:
@@ -127,19 +138,32 @@ async def download_media(
     file_name = fname or file_name
 
     p = directory / file_name
-    if p.exists():
-        return p
+    async with _path_locks[p]:
+        if p.exists():
+            return p
 
-    print(f"Downloading {p.name}...")
+        print(f"Downloading {p.name}...")
 
-    while True:
-        try:
-            return Path(await client.handle_download(
-                (file_id_obj, directory, file_name, False, fsize, progress, progress_args)
-            ))
-        except FloodWait as e:
-            print(f"Sleeping for {e.value} seconds...")
-            await asyncio.sleep(e.value)
+        while True:
+            try:
+                return Path(await client.handle_download(
+                    (file_id_obj, directory, file_name, False, fsize, progress, progress_args)
+                ))
+            except FloodWait as e:
+                print(f"Sleeping for {e.value} seconds...")
+                await asyncio.sleep(e.value)
+
+
+def urlsafe_name(message: types.Message, directory: Path, suffix: str) -> str:
+    """
+    Name a file after its message, except for stickers, which are named after the sticker so that
+    each one is only downloaded once. Stickers already saved under a message ID are kept.
+    """
+    name = f"{message.id}{suffix}"
+    sticker = getattr(message, "sticker", None)
+    if sticker is None or (directory / name).exists():
+        return name
+    return f"sticker_{sticker.file_unique_id}{suffix}"
 
 
 async def download_media_urlsafe(
@@ -157,5 +181,5 @@ async def download_media_urlsafe(
     :return: Renamed file path, original file name
     """
     file_name, file_id_obj = get_file_name(client, message)
-    renamed = str(message.id) + Path(file_name).suffix
+    renamed = urlsafe_name(message, Path(directory), Path(file_name).suffix)
     return await download_media(client, message, directory, renamed, progress, progress_args, max_file_size), file_name

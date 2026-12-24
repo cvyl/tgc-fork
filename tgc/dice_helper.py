@@ -10,6 +10,9 @@ from tgc.convert_media_types import tgs_to_apng
 # Cache sticker sets in memory so we only query Telegram once per emoji type
 _DICE_SETS: dict[str, list] = {}
 
+# Dice share their layer files, so only one can be rendered at a time
+_DICE_LOCK = asyncio.Lock()
+
 EMOJI_NAME_MAP = {
     "🎲": "die",
     "🎯": "dart",
@@ -31,6 +34,11 @@ async def _download_sticker_json(app: Client, doc: raw.types.Document, tgs_path:
 
 
 async def download_dice_animation(app: Client, emoji: str, value: int, media_path: Path) -> Path | None:
+    async with _DICE_LOCK:
+        return await _download_dice_animation(app, emoji, value, media_path)
+
+
+async def _download_dice_animation(app: Client, emoji: str, value: int, media_path: Path) -> Path | None:
     """
     Download and convert Telegram's official animated dice sticker for an outcome value.
     Returns path to converted .apng file.
@@ -75,7 +83,7 @@ async def download_dice_animation(app: Client, emoji: str, value: int, media_pat
 
             multi_script = Path(__file__).parent / "render_multi_lottie.js"
             cmd = ["node", str(multi_script), str(apng_file)] + [str(p) for p in json_files]
-            subprocess.check_call(cmd)
+            await asyncio.to_thread(subprocess.check_call, cmd)
 
             # Cleanup temp layer jsons
             for jp in json_files:
@@ -95,7 +103,7 @@ async def download_dice_animation(app: Client, emoji: str, value: int, media_pat
         if not tgs_file.is_file():
             await app.download_media(st.file_id, file_name=str(tgs_file))
 
-        res = tgs_to_apng(tgs_file)
+        res = await asyncio.to_thread(tgs_to_apng, tgs_file)
         if res and Path(res).suffix == ".apng":
             return Path(res)
         return None

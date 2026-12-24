@@ -1,5 +1,7 @@
 # TelegramBackup
 
+> This is a fork of [one-among-us/TelegramBackup](https://github.com/one-among-us/TelegramBackup) that adds [live updates](#live-updates) and faster media downloads. The `tgc` package on PyPI is the original, without these changes.
+
 This is the Telegram adapter for [tg-blog](https://github.com/one-among-us/tg-blog), a front-end for displaying telegram (or any compatible) channel data as an interactive web page.
 
 #### Motivation
@@ -15,7 +17,7 @@ Telegram has become increasingly fragile, recently [revoking usernames for inact
 
 ### Installation
 
-First, install Python `>= 3.11`. Then, run `pip install tgc`
+First, install Python `>= 3.11`. Then, run `pip install git+https://github.com/cvyl/tgc-fork`
 
 Then, to support video/animation/sticker conversion, you have to install the following non-python dependencies:
 
@@ -76,7 +78,34 @@ After all setup is complete, you can proceed to running the crawler.
 
 Simply run the `tgc` command. By default, it runs an incremental crawl preserving older posts. Use `--full` to perform a full re-crawl, or `--overlap <n>` to set the overlap window.
 
+#### Live Updates
+
+`tgc --watch` runs an incremental crawl and then keeps running. New posts, edits and deletions are saved to `posts.json` as soon as Telegram reports them, without fetching anything. A bot account has to be an admin of the channel to receive them.
+
+It also re-checks all posts in the background, 150 messages every 10 minutes, to find changes that were missed. This stays below the rate limit that a `--full` crawl runs into.
+
+Only run one `tgc` at a time, because they share a login session. If you used a cron job before, remove it. An example systemd service (`/etc/systemd/system/tgc.service`):
+
+```ini
+[Unit]
+Description=Telegram channel backup
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=tgc
+WorkingDirectory=/home/tgc
+ExecStart=/home/tgc/venv/bin/tgc --watch
+Restart=always
+RestartSec=60
+
+[Install]
+WantedBy=multi-user.target
+```
+
 ## Additional Config
+
+Media files are downloaded 4 at a time. You can change this with `concurrency` at the top level of the config, above `[[exports]]`.
 
 You can set additional configuration for each export entry like below:
 
@@ -85,6 +114,7 @@ You can set additional configuration for each export entry like below:
 | `size_limit_mb` | Limit downloaded file size (skip large files) | float |
 | `full`          | Perform full crawl instead of incremental     | bool  |
 | `overlap`       | Number of recent posts to recheck in incremental crawl (default: 20) | int |
+| `scan_minutes`  | Minutes between background checks with `--watch`, or 0 to turn them off (default: 10) | float |
 
 ### RSS Feed Generation
 
@@ -102,6 +132,10 @@ description = "「我们所经历的每个平凡的日常，也许就是连续�
 language = "zh-cn"
 image_url = "https://aza.moe/meru_256px.png"
 ```
+
+## Self-hosting tg-blog
+
+`python tools/vendor_frontend.py <directory>` downloads tg-blog and Vue so you can serve them from your own site. It removes the Google Fonts import from tg-blog's stylesheet.
 
 ## Automatic Updates using GitHub Actions
 
